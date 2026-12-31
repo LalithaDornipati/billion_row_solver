@@ -5,7 +5,10 @@ struct Open { surface: ui.web.Surface<Msg>, live: Live }
 
 @export("open_surface")
 pub fn open_surface(width: f32, height: f32, reduced: u32) -> u64 {
-    let live = try { Live.open(STATIONS)? } catch { _ => return 0 }
+    let live = try { Live.open(STATIONS)? } catch {
+        // The page shows an error when the handle is 0.
+        std.Malformed { .. } | std.Overflow { .. } | std.NotFound { .. } => return 0
+    }
     let surface = ui.web.Surface.open_with_capacity<Msg>(4096, width, height, reduced != 0)
     match std.hot.try_box_new<Open>(Open { surface: move surface, live: move live }) {
         .Ok(handle) => handle
@@ -28,9 +31,17 @@ pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i
     ui.web.write_header(h, mut header)
 }
 
-/// There is no text field in this window, so there is nothing to edit.
+/// Typing in the search field.
 @export("edit_surface")
-pub fn edit_surface(_handle: u64, _id: u64, _now_ns: u64, _basis: u64, _command: u32, _anchor: u32, _caret: u32, _data: [u8]) -> u32 { 0 }
+pub fn edit_surface(handle: u64, id: u64, now_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> u32 {
+    let o = std.hot.box_take<Open>(handle)
+    let took = o.surface.edit_with(mut o.live, id, now_ns, basis, command, anchor, caret, data, draw, { mut s, move m, move cmds =>
+        on(mut s, move m, mut cmds)
+        move cmds
+    })
+    std.hot.box_put<Open>(handle, move o)
+    if took { 1 } else { 0 }
+}
 
 @export("read_surface_quads")
 pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {

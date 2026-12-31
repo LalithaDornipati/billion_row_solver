@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs inside the sealed container. Puts the window and the solver into one package, then
-# "test" runs its tests and "site" writes the finished page to standard output as a tar file.
+# "test" runs Blood's linter and the tests, and "site" writes the finished page to standard output as a tar file.
 set -e
 app=/work/app
 mkdir -p "$app" /work/site
@@ -16,7 +16,7 @@ unset BLOOD_CPU
 cd "$app"
 
 case "$1" in
-  test) blood check && blood test ;;
+  test) blood check && blood lint && blood test ;;
   site)
     blood build -o /work/site/surface.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 >&2
     host=/home/demo/blood/pkg/ui

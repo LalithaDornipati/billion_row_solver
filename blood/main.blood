@@ -15,6 +15,7 @@ const ONES: u64 = 0x0101010101010101
 const HIGHS: u64 = 0x8080808080808080
 const MIX: u64 = 0x9E3779B97F4A7C15
 
+@derive(Copy)
 struct Usage {}
 
 /// Why a worker thread gave up.
@@ -358,10 +359,10 @@ fn print_answer(move rows: Vec<(str, Entry)>) needs { std.sys.Stdio } fails { st
     std.sys.Stdio.write_out(report(move rows))?
 }
 
-fn solve_mapped(path: str) -> Vec<(str, Entry)> needs { std.sys.Fs, std.tasks.Tasks }
+fn solve_mapped(path: str) -> Vec<(str, Entry)> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    defer { std.ReadMap.close(move map) catch { _ => () } }
+    defer { std.ReadMap.close(move map) catch { e => std.sys.Stdio.eprintln("could not close the file: $e") } }
     named(map.view_of(), solve(map.view_of(), TILE))?
 }
 
@@ -437,6 +438,9 @@ test "reading in blocks gives the simple answer" (seed: u64, mut random: std.Tap
 test "a station mean needs exactly one decimal" {
     let good = read_stations("Oslo;5.7\nDikson;-11.1\n")?
     assert good.len() == 2 && good[0].mean == 57 && good[1].mean == -111
-    let refused = try { let _ = read_stations("Baghdad;22.77\n")?; false } catch { _ => true }
+    let refused = try { let _ = read_stations("Baghdad;22.77\n")?; false } catch {
+        std.Malformed { .. } => true
+        std.Overflow { .. } | std.NotFound { .. } => false
+    }
     assert refused
 }

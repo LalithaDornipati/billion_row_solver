@@ -61,11 +61,107 @@ test "stops at exactly one billion" {
     assert live.rows == GOAL
     on(mut live, .Tick, mut cmds)
     assert !live.running && live.rows == GOAL
-    assert status(live) == "Done in 0.0 seconds"
+    assert status(live) == "Finished"
 }
 
 test "numbers as people write them" {
     assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000"
     assert grouped(1_000_000_000) == "1,000,000,000"
     assert degrees(-5) == "−0.5" && degrees(0) == "0.0" && degrees(1234) == "123.4"
+}
+
+test "search ignores case and accents, and the order can change" {
+    let live = Live.open(STATIONS)?
+    let cmds = ui.Cmds.new<Msg>()
+    assert live.listed.len() == 413 && live.listed[0] == 0
+    on(mut live, .Search("  ZURICH "), mut cmds)
+    assert live.listed.len() == 1 && live.stations[live.listed[0]].name == "Zürich"
+    on(mut live, .PickFirst, mut cmds)
+    on(mut live, .PickFirst, mut cmds)
+    assert live.picked == .Some(live.listed[0])
+    on(mut live, .Search("nowhere at all"), mut cmds)
+    assert live.listed.len() == 0
+    on(mut live, .PickFirst, mut cmds)
+    on(mut live, .ClearSearch, mut cmds)
+    on(mut live, .Sort(1), mut cmds)
+    assert live.listed.len() == 413 && live.listed[0] == 412
+    on(mut live, .Sort(2), mut cmds)
+    assert live.stations[live.listed[0]].name == "Abéché"
+}
+
+test "the records are the lowest and highest readings" {
+    let live = Live.open(STATIONS)?
+    live.work(200_000)
+    live.records()
+    for t in live.totals {
+        assert t.min >= live.totals[live.coldest].min && t.max <= live.totals[live.hottest].max
+    }
+}
+
+test "a hidden tab does not shrink the blocks" {
+    let live = Live.open(STATIONS)?
+    live.running = true
+    live.block = 1000
+    live.now = 1_000_000_000
+    live.round()
+    live.now += 1_000_000_000
+    live.round()
+    assert live.block == 1000
+    live.now += 100_000_000
+    live.round()
+    assert live.block == 800
+}
+
+test "the time left follows the last few speeds, not one of them" {
+    let live = Live.open(STATIONS)?
+    live.rows = 500_000_000
+    live.running = true
+    live.spent = 60_000_000_000
+    live.past = [1, 10_000_000, 10_000_000, 10_000_000, 10_000_000, 10_000_000, 10_000_000, 6_000_000, 14_000_000]
+    live.rate = 14_000_000
+    assert status(live) == "About 51 s left"
+}
+
+test "a long name is cut to fit" {
+    assert short("Las Palmas de Gran Canaria", 154.0) == "Las Palmas de Gran Ca…"
+    assert short("Tokyo", 154.0) == "Tokyo" && short("Zürich", 154.0) == "Zürich"
+}
+
+/// Everything Blood's layout lint finds wrong with the window at one size.
+fn untidy(live: Live, w: f32, h: f32) -> Vec<str> {
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.new<Msg>(w, h)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(live, mut shell, ui.OutlineText {}, draw)
+    let out: Vec<str> = []
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) {
+        // The test font has no narrow letters, so the comma of the big number seems too wide.
+        if f.rule == .ContentOverflow && f.limit < 16.0 { continue }
+        out.push("${w}x$h ${f.rule} ${f.detail} measured ${f.measured} limit ${f.limit}")
+    }
+    out
+}
+
+test "Blood's layout lint is happy on a phone, in a narrow pane and on a wide screen" {
+    for (w, h) in [(390.0f32, 844.0f32), (619.0, 1000.0), (620.0, 700.0), (766.0, 937.0), (1280.0, 640.0), (1280.0, 800.0)] {
+        let live = Live.open(STATIONS)?
+        let found = untidy(live, w, h)
+        live.work(50_000)
+        live.rows = 987_654_321
+        live.records()
+        live.rate = 13_000_000
+        live.past = [13_000_000]
+        live.running = true
+        live.spent = 9_000_000_000
+        live.picked = .Some(200)
+        for f in untidy(live, w, h) { found.push(f.clone()) }
+        live.query = "las palmas"
+        live.sift()
+        live.picked = .Some(live.listed[0])
+        for f in untidy(live, w, h) { found.push(f.clone()) }
+        live.query = "nowhere"
+        live.sift()
+        for f in untidy(live, w, h) { found.push(f.clone()) }
+        assert found == []
+    }
 }

@@ -4,7 +4,7 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) solved in
 
 All three programs use the same design, so the comparison is about the languages and not the algorithm.
 
-![The window partway through a billion rows: a row counter, a progress bar, a chart of all 413 stations and a table](window/screenshot.jpg)
+![The window partway through a billion rows: a row counter, a progress bar, speed and records, a chart of all 413 stations and a searchable list](window/screenshot.jpg)
 
 *The solver in a window, also written in Blood. [How to open it](#watch-it-run).*
 
@@ -40,7 +40,7 @@ You need Docker on an arm64 machine, such as an Apple silicon Mac. The programs 
 docker build -t billion-row-solver .
 
 # Test and build the Blood version, then use it to create the data
-./box.sh sh -c 'cp -r /src/blood b && cd b && blood test && blood build -o /data/brc --opt 3'
+./box.sh sh -c 'cp -r /src/blood b && cd b && blood lint && blood test && blood build -o /data/brc --opt 3'
 ./box.sh /data/brc make /src/stations.csv 100000000 /data/m100.txt
 
 # Build all three and compare: FILE ROUNDS MODE...
@@ -51,18 +51,18 @@ For the full challenge, create `1000000000` rows as `/data/m1000.txt` and run `c
 
 ## Watch it run
 
-`window/` puts the Blood solver behind a window made with Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui) package. It is compiled to WebAssembly and runs in the browser. Building it needs the solver's image from above, and the first build downloads Blood's UI packages.
+`window/` puts the Blood solver behind a window made with Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui) package. It is compiled to WebAssembly and runs in the browser through Blood's browser host, [`ui.web`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui/web). Building it needs the solver's image from above, and the first build downloads Blood's UI packages.
 
 ```sh
 ./window/build.sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory window/site
 ```
 
-Open <http://localhost:8765> and press Start. Point at the chart or choose a station in the table to see its numbers.
+Open <http://localhost:8765> and press Start. Point at the chart to see a station's numbers, or click to keep it selected. The list can be searched and sorted. In the search field, Enter picks the first match and Escape clears it.
 
-The window makes its rows as it goes instead of reading a file, and it uses one core, so its speed is not a benchmark. On the same M3 it handled about 13 million rows a second and finished the billion in 80 seconds.
+The window makes its rows as it goes instead of reading a file, and it uses one core, so its speed is not a benchmark. On the same M3 it handled about 13 million rows a second and finished the billion in 77 seconds. Browsers slow down hidden tabs, so keep the tab in view.
 
-To run its tests:
+To check it with Blood's own tools (`blood check`, `blood lint` and `blood test`; one test runs `ui.lint_layout` on the window at six sizes):
 
 ```sh
 BRC_IMAGE=billion-row-window ./box.sh sh /src/window/compile.sh test
