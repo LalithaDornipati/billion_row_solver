@@ -283,6 +283,18 @@ pub fn simple(text: str) -> str fails { std.Malformed, std.Overflow, std.NotFoun
 
 struct Station { name: str, mean: i64 }
 
+/// Reads `name;12.3` lines. Refuses a mean that does not have exactly one decimal.
+fn read_stations(list: str) -> Vec<Station> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let stations: Vec<Station> = []
+    for line in list.trim().lines() {
+        let kv = line.split_once(";")?
+        let number = kv.after.split_once(".")?
+        if number.after.len() != 1 { fail std.Malformed { at: 0 } }
+        stations.push(Station { name: kv.before.clone(), mean: std.num.parse_i64(kv.after.replace(".", ""))? })
+    }
+    stations
+}
+
 @inline
 fn next(mut x: u64) -> u64 {
     x ^= x << 13
@@ -322,11 +334,7 @@ fn make_block(stations: Vec<Station>, seed: u64, rows: u64) -> std.bytes.Bytes {
 
 fn make(list: str, rows: u64, path: str) needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
-    let stations: Vec<Station> = []
-    for line in std.sys.Fs.read_text(list)?.trim().lines() {
-        let kv = line.split_once(";")?
-        stations.push(Station { name: kv.before.clone(), mean: std.num.parse_i64(kv.after.replace(".", ""))? })
-    }
+    let stations = read_stations(std.sys.Fs.read_text(list)?)?
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     let block: u64 = 1_000_000
@@ -424,4 +432,11 @@ test "reading in blocks gives the simple answer" (seed: u64, mut random: std.Tap
         std.sys.write_text("d.txt", text)?
         assert report(solve_blocks("d.txt", size)?) == simple(text)?
     }
+}
+
+test "a station mean needs exactly one decimal" {
+    let good = read_stations("Oslo;5.7\nDikson;-11.1\n")?
+    assert good.len() == 2 && good[0].mean == 57 && good[1].mean == -111
+    let refused = try { let _ = read_stations("Baghdad;22.77\n")?; false } catch { _ => true }
+    assert refused
 }

@@ -1,0 +1,510 @@
+/// A window onto the solver. It makes weather rows, runs them through the same `tile` function
+/// as the command line version, and draws the running totals of every station.
+namespace brc
+
+const GOAL: u64 = 1_000_000_000
+const FIRST_BLOCK: u64 = 40
+const LARGEST_BLOCK: u64 = 2_000_000
+/// How long one round of work plus drawing should take.
+const ROUND_NS: u64 = 40_000_000
+const RATE_NS: u64 = 400_000_000
+
+/// Range of the temperature axis, in tenths of a degree.
+const LOW: f32 = -800.0
+const HIGH: f32 = 800.0
+const TICKS: [str; 5] = ["80°", "40°", "0°", "−40°", "−80°"]
+/// Room above and below the plot, so the first and last axis labels fit.
+const EDGE: f32 = 8.0
+/// Stations per canvas. One canvas holds at most 256 strokes.
+const HALF: u64 = 207
+
+@derive(Copy, Eq)
+pub enum Msg { Toggle, Restart, Tick, Point(u64), Unpoint, Pick(u64) }
+
+@derive(Copy)
+struct Total { min: i32 = 0, max: i32 = 0, sum: i64 = 0, count: u64 = 0 }
+
+pub struct Live {
+    /// Coldest station first. This is also the order of the chart and the table.
+    stations: Vec<Station>
+    index: Map<str, u64>
+    totals: Vec<Total>
+    rows: u64 = 0
+    blocks: u64 = 0
+    block: u64 = FIRST_BLOCK
+    running: bool = false
+    /// Set by the host before each step.
+    now: u64 = 0
+    last: u64 = 0
+    /// Time spent running, pauses left out.
+    spent: u64 = 0
+    rate: u64 = 0
+    rate_rows: u64 = 0
+    rate_ns: u64 = 0
+    /// Goes up when the table should show new numbers. The chart follows every round.
+    edition: u64 = 0
+    pointed: Option<u64> = .None
+    picked: Option<u64> = .None
+}
+
+pub fn Live.open(list: str) -> Live fails { std.Malformed, std.Overflow, std.NotFound } {
+    let stations = read_stations(list)?
+    stations.sort_by { a, b => a.mean.cmp(b.mean) }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..stations.len() { index.insert(stations[i].name.clone(), i) }
+    let totals: Vec<Total> = Vec.filled(stations.len(), Total {})
+    Live { stations, index, totals }
+}
+
+/// Makes one block of rows and adds it to the totals.
+fn Live.work(mut s: Live, rows: u64) {
+    let text = make_block(s.stations, s.blocks, rows)
+    let data = text.view_of()
+    for e in tile(data, 0, data.len()) {
+        let .Some(i) = s.index.lookup_bytes(data[e.at..e.at + e.len]) else { continue }
+        let t = s.totals[i]
+        s.totals[i] = if t.count == 0 {
+            Total { min: e.min, max: e.max, sum: e.sum, count: e.count }
+        } else {
+            Total {
+                min: std.num.min(t.min, e.min), max: std.num.max(t.max, e.max),
+                sum: t.sum + e.sum, count: t.count + e.count,
+            }
+        }
+    }
+    s.blocks += 1
+    s.rows += rows
+}
+
+/// One round: measure the last one, choose the size of the next, then do it.
+fn Live.round(mut s: Live) {
+    if s.last > 0 && s.now > s.last {
+        let took = s.now - s.last
+        s.spent += took
+        s.rate_ns += took
+        if s.rate_ns >= RATE_NS {
+            s.rate = s.rate_rows * 1000 / (s.rate_ns / 1_000_000)
+            s.rate_rows = 0
+            s.rate_ns = 0
+            s.edition += 1
+        }
+        // Blocks start tiny, so the first rows can be seen arriving.
+        if took < ROUND_NS {
+            s.block += s.block / 14 + 1
+        } else if took > ROUND_NS + ROUND_NS / 3 {
+            s.block -= s.block / 5
+        }
+        s.block = std.num.clamp(s.block, FIRST_BLOCK, LARGEST_BLOCK)
+    }
+    s.last = s.now
+    if s.rows >= GOAL {
+        s.running = false
+        s.edition += 1
+        return
+    }
+    let rows = std.num.min(s.block, GOAL - s.rows)
+    s.work(rows)
+    s.rate_rows += rows
+}
+
+fn Live.clear(mut s: Live) {
+    for i in 0..s.totals.len() { s.totals[i] = Total {} }
+    s.rows = 0
+    s.blocks = 0
+    s.block = FIRST_BLOCK
+    s.running = false
+    s.last = 0
+    s.spent = 0
+    s.rate = 0
+    s.rate_rows = 0
+    s.rate_ns = 0
+    s.edition += 1
+}
+
+pub fn on(mut s: Live, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Toggle => {
+            if s.rows >= GOAL { s.clear() }
+            s.running = !s.running
+            s.last = 0
+            s.edition += 1
+            if s.running { cmds.after(std.time.millis(1), .Tick) }
+        }
+        .Restart => s.clear()
+        .Tick => {
+            if s.running { s.round() }
+            if s.running { cmds.after(std.time.millis(1), .Tick) }
+        }
+        .Point(i) => { s.pointed = .Some(i) }
+        .Unpoint => { s.pointed = .None }
+        .Pick(i) => {
+            s.picked = if s.picked == .Some(i) { .None } else { .Some(i) }
+            s.edition += 1
+        }
+    }
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let d: [u8] = digits
+    let out = ""
+    for i in 0..d.len() {
+        if i > 0 && (d.len() - i) % 3 == 0 { out.push(",") }
+        out.push("${d[i].to_u64() - 48}")
+    }
+    out
+}
+
+/// Tenths of a degree as `−12.3`.
+fn degrees(tenths: i64) -> str {
+    let out = if tenths < 0 { "−" } else { "" }
+    let u = if tenths < 0 { (-tenths).to_u64() } else { tenths.to_u64() }
+    out.push("${u / 10}.${u % 10}")
+    out
+}
+
+/// Mean in tenths, rounded half up as in the challenge.
+fn Total.mean(t: Total) -> i64 {
+    let n = t.count.to_i64()
+    std.i64.div_floor(2 * t.sum + n, 2 * n)
+}
+
+/// Every colour comes from Blood's own dark theme, and red is its accent.
+fn theme() -> ui.Theme { ui.Theme.dark() }
+
+fn font(size: f32, face: u8, ink: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(ink) }
+}
+
+fn rightward(st: ui.Style) -> ui.Style { ui.Style { text_align: .Some(.Right), ..st } }
+
+fn centred(st: ui.Style) -> ui.Style { ui.Style { text_align: .Some(.Center), ..st } }
+
+fn from_left(pt: f32) -> ui.Insets {
+    ui.Insets { left: pt, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
+}
+
+/// The card of Blood's own examples.
+fn card_style() -> ui.Style {
+    let t = theme()
+    ui.Style {
+        radius: 12.0, corners: .Squircle, bg: .Some(t.surface)
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    }
+}
+
+fn y_of(tenths: f32, h: f32) -> f32 {
+    EDGE + (HIGH - tenths) / (HIGH - LOW) * (h - 2.0 * EDGE)
+}
+
+fn line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width, ink })
+}
+
+/// A line that is clear at its start and reaches full colour at its end. The feather is counted
+/// from both sides of the line's middle, so it is twice the length.
+fn fade(mut c: ui.canvas.Ctx, x: f32, from: f32, to: f32, width: f32, ink: ui.Color) {
+    let tail = if from > to { from - to } else { to - from }
+    c.line(ui.canvas.Pt.new(x, from), ui.canvas.Pt.new(x, to), ui.canvas.StrokeStyle { width, ink, tail_feather_px: 2.0 * tail })
+}
+
+fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, radius: f32, ink: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x, y), radius * 0.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: radius, ink })
+}
+
+@derive(Copy)
+enum Edge { Highest, Average, Lowest }
+
+fn Edge.of(e: Edge, t: Total) -> f32 {
+    match e {
+        .Highest => t.max.to_f32()
+        .Average => t.mean().to_f32()
+        .Lowest => t.min.to_f32()
+    }
+}
+
+/// One curve through all the stations, split over canvases that hold 256 strokes each.
+fn curve(s: Live, mut v: ui.View<Msg>, key: str, e: Edge, size: ui.Size, width: f32, ink: ui.Color) {
+    let n = s.stations.len()
+    let step = size.w / n.to_f32()
+    for part in 0..2u64 {
+        v.canvas("$key$part", size) { mut c, _ =>
+            for i in part * HALF..std.num.min(n - 1, (part + 1) * HALF) {
+                let a = s.totals[i]
+                let b = s.totals[i + 1]
+                if a.count > 0 && b.count > 0 {
+                    let x = (i.to_f32() + 0.5) * step
+                    c.line(
+                        ui.canvas.Pt.new(x, y_of(e.of(a), size.h)), ui.canvas.Pt.new(x + step, y_of(e.of(b), size.h)),
+                        ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// The average of every station as a line, in a band from its lowest to its highest reading.
+fn chart(s: Live, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = theme()
+    let n = s.stations.len()
+    let step = w / n.to_f32()
+    let size = ui.Size { w, h }
+    let focus = if s.pointed is .Some(_) { s.pointed } else { s.picked }
+    v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas("grid", size) { mut c, _ =>
+            for k in 0..5u64 {
+                let y = y_of(800.0 - 400.0 * k.to_f32(), h)
+                line(mut c, 0.0, y, w, y, 1.0, t.subtle.with_alpha(if k == 2 { 0.45 } else { 0.18 }))
+            }
+        }
+        for part in 0..4u64 {
+            v.canvas("band$part", size) { mut c, _ =>
+                for i in part * (HALF / 2 + 1)..std.num.min(n, (part + 1) * (HALF / 2 + 1)) {
+                    let one = s.totals[i]
+                    if one.count > 0 {
+                        let x = (i.to_f32() + 0.5) * step
+                        let mean = y_of(one.mean().to_f32(), h)
+                        fade(mut c, x, y_of(one.max.to_f32(), h), mean, step, t.accent.with_alpha(0.5))
+                        fade(mut c, x, y_of(one.min.to_f32(), h), mean, step, t.accent.with_alpha(0.5))
+                    }
+                }
+            }
+        }
+        curve(s, mut v, "high", .Highest, size, 1.0, t.accent.with_alpha(0.55))
+        curve(s, mut v, "low", .Lowest, size, 1.0, t.accent.with_alpha(0.55))
+        curve(s, mut v, "mean", .Average, size, 2.5, t.text)
+        if s.rows == 0 { empty(s, mut v) }
+        if focus is .Some(i) {
+            let x = (i.to_f32() + 0.5) * step
+            let one = s.totals[i]
+            v.canvas("focus", size) { mut c, _ =>
+                line(mut c, x, EDGE, x, h - EDGE, 1.0, t.muted)
+                if one.count > 0 {
+                    for e in [Edge.Highest, Edge.Average, Edge.Lowest] {
+                        let y = y_of(e.of(one), h)
+                        dot(mut c, x, y, 6.0, t.surface)
+                        dot(mut c, x, y, 4.0, if e is .Average { t.text } else { t.accent })
+                    }
+                }
+            }
+            tip(s, mut v, i, x, w)
+        }
+    }
+    v.on_input { move ev => match ev.kind {
+        .Move | .Down { .. } => {
+            let at = std.num.clamp<f32>(ev.x / step, 0.0, (n - 1).to_f32())
+            .Send(.Point(at.to_u64()))
+        }
+        .Leave | .Cancel => .Send(.Unpoint)
+        _ => .Pass
+    } }
+    v.describe_label("Chart of the lowest, average and highest temperature of every station. The table has the same numbers.")
+}
+
+/// What the plot says before the first row.
+fn empty(s: Live, mut v: ui.View<Msg>) {
+    let t = theme()
+    let patch = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 6.0) })
+    let quiet = v.style(centred(font(13.0, ui.FACE_REGULAR, t.muted)))
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+        v.col("patch", ui.Box { w: .Fixed(270.0), h: .Hug, style: patch }) { mut v =>
+            v.text_box("t", if s.running { "Reading the first rows" } else { "Press Start to fill this in, row by row" }, .Fill, .Hug, quiet)
+        }
+    }
+}
+
+/// The numbers of the station under the pointer, or of the one chosen in the table.
+fn tip(s: Live, mut v: ui.View<Msg>, i: u64, x: f32, w: f32) {
+    let t = theme()
+    let wide: f32 = 200.0
+    let left = if x + wide + 20.0 > w { std.num.max<f32>(x - wide - 16.0, 0.0) } else { x + 16.0 }
+    let box = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(t.surface, t.border, 0.6)), border: .Some(t.subtle.with_alpha(0.4)), border_w: 1.0
+        radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 12.0)
+        shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.4
+    })
+    let name = v.style(font(14.0, ui.FACE_SEMIBOLD, t.text))
+    let quiet = v.style(font(12.5, ui.FACE_REGULAR, t.muted))
+    let number = v.style(rightward(font(12.5, ui.FACE_TABULAR_MONO, t.text)))
+    let one = s.totals[i]
+    v.row("tip-at", ui.Box { pad: from_left(left) }) { mut v =>
+        v.col("tip", ui.Box { w: .Fixed(wide), gap: 6.0, style: box }) { mut v =>
+            v.text_box("name", s.stations[i].name, .Fill, .Hug, name)
+            if one.count == 0 {
+                v.text_box("none", "No rows yet", .Fill, .Hug, quiet)
+            } else {
+                let lines: Vec<(str, str)> = [
+                    ("Highest", degrees(one.max.to_i64())), ("Average", degrees(one.mean())),
+                    ("Lowest", degrees(one.min.to_i64())), ("Rows", grouped(one.count)),
+                ]
+                for k in 0..lines.len() {
+                    v.row_ix(k, ui.Box {}) { mut v =>
+                        v.text_box("k", lines[k].0, .Fixed(64.0), .Hug, quiet)
+                        v.text_box("n", lines[k].1, .Fill, .Hug, number)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn table(s: Live, mut v: ui.View<Msg>) {
+    let t = theme()
+    let card = v.style(card_style())
+    let name = v.style(font(13.5, ui.FACE_REGULAR, t.text))
+    let number = v.style(rightward(font(12.5, ui.FACE_TABULAR_MONO, t.text)))
+    let faint = v.style(rightward(font(12.5, ui.FACE_TABULAR_MONO, t.muted)))
+    let head = v.style(font(12.0, ui.FACE_MEDIUM, t.muted))
+    let head_right = v.style(rightward(font(12.0, ui.FACE_MEDIUM, t.muted)))
+    let plain = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.border.with_alpha(0.55)), pad: ui.Insets.xy(18.0, 0.0) })
+    let chosen = v.style(ui.Style { bg: .Some(t.border), hover_bg: .Some(t.border), pad: ui.Insets.xy(18.0, 0.0) })
+    v.col_rev("table", s.edition, ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.text_box("name", "Station", .Fill, .Hug, head)
+            v.text_box("low", "Lowest", .Fixed(60.0), .Hug, head_right)
+            v.text_box("mean", "Average", .Fixed(66.0), .Hug, head_right)
+            v.text_box("high", "Highest", .Fixed(66.0), .Hug, head_right)
+        }
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..s.stations.len() {
+                let one = s.totals[i]
+                let known = one.count > 0
+                let row = if s.picked == .Some(i) { chosen } else { plain }
+                ui.kit.divider_h(mut v, "d$i", .Dark)
+                v.row_ix(i, ui.Box { h: .Fixed(38.0), align: .Center, style: row }) { mut v =>
+                    v.text_box("name", s.stations[i].name, .Fill, .Hug, name)
+                    v.text_box("low", if known { degrees(one.min.to_i64()) } else { "–" }, .Fixed(60.0), .Hug, faint)
+                    v.text_box("mean", if known { degrees(one.mean()) } else { "–" }, .Fixed(66.0), .Hug, number)
+                    v.text_box("high", if known { degrees(one.max.to_i64()) } else { "–" }, .Fixed(66.0), .Hug, faint)
+                }
+                v.on_click(.Pick(i))
+            }
+        }
+    }
+}
+
+fn status(s: Live) -> str {
+    let seconds = degrees((s.spent / 100_000_000).to_i64())
+    if s.rows == 0 && !s.running { return "Ready" }
+    if s.rows >= GOAL { return "Done in $seconds seconds" }
+    if !s.running { return "Paused after $seconds seconds" }
+    if s.rate == 0 { return "Starting" }
+    if s.rate < 1_000_000 { return "${grouped(s.rate)} rows a second" }
+    "${degrees((s.rate / 100_000).to_i64())} million rows a second"
+}
+
+fn action(s: Live) -> str {
+    if s.running { return "Pause" }
+    if s.rows >= GOAL { return "Run again" }
+    if s.rows > 0 { "Continue" } else { "Start" }
+}
+
+/// The card around the chart: legend, axis labels and the plot.
+fn panel(s: Live, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = theme()
+    let card = v.style(card_style())
+    let quiet = v.style(font(12.5, ui.FACE_REGULAR, t.muted))
+    let quiet_right = v.style(rightward(font(12.5, ui.FACE_REGULAR, t.muted)))
+    let axis = v.style(rightward(font(12.0, ui.FACE_REGULAR, t.muted)))
+    let band = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.55)), radius: 3.0 })
+    let mean = v.style(ui.Style { bg: .Some(t.text), corners: .Capsule })
+    let plot_w = w - 40.0 - 44.0
+    let plot_h = h - 40.0 - 32.0 - 28.0
+    v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("legend", ui.Box { h: .Fixed(32.0), gap: 8.0 }) { mut v =>
+            v.row("mean", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed(14.0), h: .Fixed(2.5), style: mean })
+                v.text_box("t", "Average", .Fixed(64.0), .Hug, quiet)
+            }
+            v.row("range", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed(14.0), h: .Fixed(10.0), style: band })
+                v.text_box("t", "Lowest to highest, °C", .Fixed(150.0), .Hug, quiet)
+            }
+        }
+        v.row("area", ui.Box { h: .Fixed(plot_h), gap: 10.0 }) { mut v =>
+            v.col("axis", ui.Box { w: .Fixed(34.0), h: .Fill, justify: .SpaceBetween }) { mut v =>
+                for k in 0..5u64 { v.text_box("t$k", TICKS[k], .Fill, .Fixed(16.0), axis) }
+            }
+            chart(s, mut v, plot_w, plot_h)
+        }
+        v.row("order", ui.Box { h: .Fixed(28.0), align: .End, pad: from_left(44.0) }) { mut v =>
+            v.text_box("cold", "Coldest: ${s.stations[0].name}", .Fill, .Hug, quiet)
+            v.text_box("hot", "Hottest: ${s.stations[s.stations.len() - 1].name}", .Fill, .Hug, quiet_right)
+        }
+    }
+}
+
+/// The row count. Every digit has a box of the same width, so the number does not shake.
+fn counter(s: Live, mut v: ui.View<Msg>, size: f32) {
+    let t = theme()
+    let ink = v.style(centred(font(size, ui.FACE_SEMIBOLD, t.text)))
+    let text = grouped(s.rows)
+    let glyphs: [u8] = text
+    v.row("rows", ui.Box { w: .Hug, h: .Fixed(size * 1.2) }) { mut v =>
+        for i in 0..glyphs.len() {
+            let comma = glyphs[i] == 44
+            let glyph = if comma { "," } else { "${glyphs[i].to_u64() - 48}" }
+            v.text_box("g${glyphs.len() - i}", glyph, .Fixed(size * if comma { 0.29 } else { 0.64 }), .Hug, ink)
+        }
+        v.decorative()
+    }
+    v.describe_label("$text rows")
+}
+
+fn buttons(s: Live, mut v: ui.View<Msg>, w: f32) {
+    let main = ui.kit.ButtonStyle { kind: if s.running { .Secondary } else { .Primary }, size: .Lg, radius: 10.0, fill: true }
+    let other = ui.kit.ButtonStyle { kind: .Secondary, size: .Lg, radius: 10.0, fill: true }
+    if s.rows > 0 {
+        v.col("again-at", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => ui.kit.button(mut v, "again", "Start over", other, .Dark, .Restart) }
+    }
+    v.col("go-at", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => ui.kit.button(mut v, "go", action(s), main, .Dark, .Toggle) }
+}
+
+pub fn draw(s: Live, mut v: ui.View<Msg>) {
+    let t = theme()
+    let wide = v.width() >= 900.0
+    let pad: f32 = if wide { 36.0 } else { 20.0 }
+    let inner = std.num.max<f32>(v.width() - 2.0 * pad, 240.0)
+    let page = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(pad) })
+    let caption = v.style(font(15.0, ui.FACE_REGULAR, t.muted))
+    let caption_right = v.style(rightward(font(15.0, ui.FACE_REGULAR, t.muted)))
+    let small = v.style(font(12.5, ui.FACE_REGULAR, t.muted))
+    let done = (s.rows.to_f64() / GOAL.to_f64()).to_f32()
+    let tall = v.height() - 2.0 * pad
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(if wide { 68.0 } else { 46.0 }), align: .Center, gap: 10.0 }) { mut v =>
+            counter(s, mut v, if wide { 56.0 } else { 36.0 })
+            v.space()
+            if wide { buttons(s, mut v, 124.0) }
+        }
+        v.row("said", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+            v.text_box("of", if wide { "of one billion weather rows, read by a Blood program" } else { "of one billion rows" }, .Fill, .Hug, caption)
+            if wide { v.text_box("speed", status(s), .Fixed(300.0), .Hug, caption_right) }
+        }
+        if !wide {
+            v.row("speed-at", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => v.text_box("speed", status(s), .Fill, .Hug, caption) }
+        }
+        v.spacer("s1", .Fill, .Fixed(14.0))
+        let shown = v.spring("progress", done, motion.REFLOW)
+        ui.kit.progress_bar(mut v, "bar", shown, inner, .Dark)
+        v.spacer("s2", .Fill, .Fixed(if wide { 28.0 } else { 16.0 }))
+        if wide {
+            let h = std.num.max<f32>(tall - 176.0, 260.0)
+            v.row("body", ui.Box { h: .Fixed(h), gap: 20.0 }) { mut v =>
+                panel(s, mut v, inner - 420.0, h)
+                table(s, mut v)
+            }
+            v.spacer("s3", .Fill, .Fixed(16.0))
+            v.text_box("note", "The rows are made as they are read, on one processor core. The command line version reads them from a file on all cores, in 12.4 seconds.", .Fill, .Fixed(20.0), small)
+        } else {
+            let each = (inner - 10.0) * 0.5
+            v.row("go-row", ui.Box { h: .Fixed(40.0), gap: 10.0 }) { mut v => buttons(s, mut v, if s.rows > 0 { each } else { inner }) }
+            v.spacer("s4", .Fill, .Fixed(16.0))
+            panel(s, mut v, inner, std.num.max<f32>((tall - 186.0) * 0.55, 240.0))
+            v.spacer("s5", .Fill, .Fixed(12.0))
+            table(s, mut v)
+        }
+    }
+}

@@ -4,6 +4,10 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) solved in
 
 All three programs use the same design, so the comparison is about the languages and not the algorithm.
 
+![The window partway through a billion rows: a row counter, a progress bar, a chart of all 413 stations and a table](window/screenshot.jpg)
+
+*The solver in a window, also written in Blood. [How to open it](#watch-it-run).*
+
 ## Results
 
 Apple M3, 8 threads, in a Linux container. Median time in seconds, lower is better.
@@ -45,15 +49,37 @@ docker build -t billion-row-solver .
 
 For the full challenge, create `1000000000` rows as `/data/m1000.txt` and run `compare.py /data/m1000.txt 3 solve`. The file takes 14 GB. To delete all data, run `docker volume rm blood-1brc`.
 
+## Watch it run
+
+`window/` puts the Blood solver behind a window made with Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui) package. It is compiled to WebAssembly and runs in the browser. Building it needs the solver's image from above, and the first build downloads Blood's UI packages.
+
+```sh
+./window/build.sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory window/site
+```
+
+Open <http://localhost:8765> and press Start. Point at the chart or choose a station in the table to see its numbers.
+
+The window makes its rows as it goes instead of reading a file, and it uses one core, so its speed is not a benchmark. On the same M3 it handled about 13 million rows a second, or a little over a minute for the billion.
+
+To run its tests:
+
+```sh
+BRC_IMAGE=billion-row-window ./box.sh sh /src/window/compile.sh test
+```
+
 ## Files
 
 | Path | Contents |
 |---|---|
 | `blood/main.blood` | Blood solver, data generator, a simple checking solver and tests |
 | `c/brc.c`, `rust/brc.rs` | The same solver in C and Rust |
+| `window/` | The window: `view.blood` draws it, `web.blood` connects it to the browser |
 | `compare.py` | Builds and times all versions, and fails if any answer differs |
 | `stations.csv` | 413 stations and mean temperatures, from the challenge's data generator |
 
 The generated temperatures are close to a normal distribution but don't match the official file exactly, so don't compare these times with the challenge's leaderboard.
+
+The challenge's list gives Baghdad as `22.77`, the only mean with two decimals. The data for the results above was made before the generator checked for that, so every Baghdad row in it reads 99.9. All programs read the same file and gave the same answers, so the comparison still holds. The list here now says `22.8`, and the generator refuses anything but one decimal.
 
 Blood is an early pre-alpha language, and its syntax may change after 0.0.28.

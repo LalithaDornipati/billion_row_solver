@@ -1,0 +1,71 @@
+namespace brc
+
+/// The window's totals in the format of the command line version.
+fn Live.answer(s: Live) -> str {
+    let rows: Vec<(str, Entry)> = []
+    for i in 0..s.stations.len() {
+        let t = s.totals[i]
+        if t.count > 0 {
+            rows.push((s.stations[i].name.clone(), Entry { min: t.min, max: t.max, sum: t.sum, count: t.count, ..EMPTY }))
+        }
+    }
+    report(move rows)
+}
+
+test "the window's totals match the simple solver" (seed: u64, mut random: std.Tape) {
+    let live = Live.open(STATIONS)?
+    let text = ""
+    for k in 0..1 + random.pick(4) {
+        let rows = 1 + random.pick(500)
+        text.push(make_block(live.stations, k, rows).to_str()?)
+        live.work(rows)
+    }
+    assert live.answer() == simple(text)?
+}
+
+test "every station settles near its own average" {
+    let live = Live.open(STATIONS)?
+    assert live.stations.len() == 413
+    for _ in 0..10 { live.work(100_000) }
+    let counted: u64 = 0
+    for i in 0..413u64 {
+        let off = live.totals[i].mean() - live.stations[i].mean
+        assert off > -15 && off < 15
+        counted += live.totals[i].count
+    }
+    assert counted == 1_000_000 && live.rows == counted
+}
+
+test "start, pause and start over" {
+    let live = Live.open(STATIONS)?
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut live, .Toggle, mut cmds)
+    assert live.running && live.rows == 0
+    live.now = 1_000_000
+    on(mut live, .Tick, mut cmds)
+    let rows = live.rows
+    assert rows == FIRST_BLOCK
+    on(mut live, .Toggle, mut cmds)
+    on(mut live, .Tick, mut cmds)
+    assert !live.running && live.rows == rows
+    on(mut live, .Restart, mut cmds)
+    assert live.rows == 0 && live.totals[0].count == 0
+}
+
+test "stops at exactly one billion" {
+    let live = Live.open(STATIONS)?
+    let cmds = ui.Cmds.new<Msg>()
+    live.rows = GOAL - 25
+    live.running = true
+    on(mut live, .Tick, mut cmds)
+    assert live.rows == GOAL
+    on(mut live, .Tick, mut cmds)
+    assert !live.running && live.rows == GOAL
+    assert status(live) == "Done in 0.0 seconds"
+}
+
+test "numbers as people write them" {
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000"
+    assert grouped(1_000_000_000) == "1,000,000,000"
+    assert degrees(-5) == "−0.5" && degrees(0) == "0.0" && degrees(1234) == "123.4"
+}
