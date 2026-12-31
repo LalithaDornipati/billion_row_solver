@@ -60,7 +60,7 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory window/site
 
 Open <http://localhost:8765> and press Start. Point at the chart or choose a station in the table to see its numbers.
 
-The window makes its rows as it goes instead of reading a file, and it uses one core, so its speed is not a benchmark. On the same M3 it handled about 13 million rows a second, or a little over a minute for the billion.
+The window makes its rows as it goes instead of reading a file, and it uses one core, so its speed is not a benchmark. On the same M3 it handled about 13 million rows a second and finished the billion in 80 seconds.
 
 To run its tests:
 
