@@ -1,0 +1,6 @@
+m1000.txt, 13.8 GB, 3 rounds, all answers identical
+
+solve         median s     min     max  user s   sys s  vs Blood
+  Blood         12.434  10.670  13.666   40.63   31.06  1.00x
+  C             11.732  10.792  19.054   39.74   28.45  0.94x
+  Rust          11.987  11.326  13.975   45.07   27.04  0.96x

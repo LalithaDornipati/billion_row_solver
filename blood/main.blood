@@ -1,0 +1,427 @@
+/// The One Billion Row Challenge: min/mean/max temperature per weather station.
+///
+///     brc make STATIONS ROWS OUT    writes a data file
+///     brc solve FILE                fast parallel solver, reads the file in blocks
+///     brc mapped FILE               the same, memory-maps the file instead
+///     brc check FILE                simple solver, used to check the fast one
+namespace brc
+
+const TILE: u64 = 16_777_216
+/// Longest line the challenge allows: a 100-byte name, `;-99.9` and a newline.
+const LONGEST_LINE: u64 = 107
+const SLOTS: u64 = 16_384
+const SEMICOLONS: u64 = 0x3B3B3B3B3B3B3B3B
+const ONES: u64 = 0x0101010101010101
+const HIGHS: u64 = 0x8080808080808080
+const MIX: u64 = 0x9E3779B97F4A7C15
+
+struct Usage {}
+
+/// Why a worker thread gave up.
+struct Stopped { why: str }
+
+/// Running totals for one station, 64 bytes. Temperatures are in tenths of a degree.
+/// The name is `len` bytes at offset `at` of the file; `w0` and `w1` hold its first 16.
+@derive(Copy)
+pub struct Entry {
+    w0: u64,
+    w1: u64,
+    hash: u64,
+    at: u64,
+    len: u64,
+    min: i32,
+    max: i32,
+    sum: i64,
+    count: u64,
+}
+
+const EMPTY: Entry = Entry { w0: 0, w1: 0, hash: 0, at: 0, len: 0, min: 0, max: 0, sum: 0, count: 0 }
+
+/// High bit set in each byte of `w` that is a semicolon (exact for the lowest one).
+@inline(always)
+@overflow(wrap)
+fn semicolons(w: u64) -> u64 {
+    let x = w ^ SEMICOLONS
+    (x - ONES) & (x ^ std.u64.MAX) & HIGHS
+}
+
+@inline(always)
+@overflow(wrap)
+fn mix(h: u64, w: u64) -> u64 {
+    let x = (h ^ w) * MIX
+    x ^ (x >> 32)
+}
+
+/// Mask of the bytes below the lowest semicolon found, or every byte when there is none.
+@inline(always)
+@overflow(wrap)
+fn below(hit: u64) -> u64 {
+    if hit == 0 { std.u64.MAX } else { (hit ^ (hit - 1)) >> 8 }
+}
+
+/// Reads `-99.9` to `99.9` from the low bytes of `t` without branching on the digits.
+/// Returns the value in tenths and the bytes used, newline included.
+@inline(always)
+@overflow(wrap)
+fn temperature(t: u64) -> (i64, u64) {
+    let flipped = t ^ std.u64.MAX
+    // Digits have bit 4 set; '.' and '-' don't. The dot is in byte 1, 2 or 3.
+    let dot = (flipped & 0x10101000).trailing_zeros()
+    let minus = (flipped >> 4) & 1
+    let digits = ((t & (std.u64.MAX ^ (minus * 0xFF))) << (28 - dot)) & 0x0F000F0F00
+    let size = ((digits * 0x640A0001) >> 32) & 0x3FF
+    let value = if minus == 1 { 0 - size.to_i64() } else { size.to_i64() }
+    (value, (dot >> 3) + 3)
+}
+
+/// Adds the totals `e` for the station named `data[e.at..e.at + e.len]`.
+@inline(always)
+fn add(data: [u8], mut table: Vec<Entry>, e: Entry) {
+    let i = e.hash & (SLOTS - 1)
+    loop {
+        if table[i].count == 0 {
+            table[i] = e
+            return
+        }
+        let old_at = table[i].at
+        if table[i].w0 == e.w0 && table[i].w1 == e.w1 && table[i].len == e.len
+            && (e.len <= 16 || data[old_at..old_at + e.len] == data[e.at..e.at + e.len]) {
+            table[i].min = std.num.min(table[i].min, e.min)
+            table[i].max = std.num.max(table[i].max, e.max)
+            table[i].sum += e.sum
+            table[i].count += e.count
+            return
+        }
+        i = (i + 1) & (SLOTS - 1)
+    }
+}
+
+/// The eight bytes at `at`, with zeros past the end of `data`.
+@inline
+fn word(data: [u8], at: u64) -> u64 {
+    if at + 8 <= data.len() { return std.bytes.load_u64_le(data, at) }
+    let w: u64 = 0
+    let shift: u64 = 0
+    for i in at..data.len() {
+        w |= data[i].to_u64() << shift
+        shift += 8
+    }
+    w
+}
+
+/// Totals for the lines that start inside `data[from..to]`.
+fn tile(data: [u8], from: u64, to: u64) -> Vec<Entry> {
+    let table: Vec<Entry> = Vec.filled(SLOTS, EMPTY)
+    let pos = from
+    if from > 0 { pos = std.bytes.find_byte(data, from - 1, data.len(), '\n') + 1 }
+    while pos < to {
+        let start = pos
+        let a = word(data, pos)
+        let b = word(data, pos + 8)
+        let hit_a = semicolons(a)
+        let hit_b = semicolons(b)
+        let w0 = a & below(hit_a)
+        let w1 = if hit_a == 0 { b & below(hit_b) } else { 0 }
+        let hash = mix(mix(0, w0), w1)
+        if hit_a | hit_b != 0 {
+            let in_b = 8 + hit_b.trailing_zeros() / 8
+            let in_a = hit_a.trailing_zeros() / 8
+            pos += if hit_a == 0 { in_b } else { in_a }
+        } else {
+            // Names of 16 bytes or more are rare.
+            pos = std.bytes.find_byte(data, std.num.min(pos + 16, data.len()), data.len(), ';')
+            let _ = data[pos] // Traps if the file ends inside a name.
+            for k in start + 16..pos { hash = mix(hash, data[k].to_u64()) }
+        }
+        let len = pos - start
+        let (value, used) = temperature(word(data, pos + 1))
+        pos += 1 + used
+        let v = value.to_i32()
+        add(data, mut table, Entry { w0, w1, hash, at: start, len, min: v, max: v, sum: value, count: 1 })
+    }
+    table.retain { e => e.count > 0 }
+    table
+}
+
+/// Splits the file into tiles, totals them on every core and merges the results.
+pub fn solve(data: [u8], tile_size: u64) -> Vec<Entry> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        starts.push(at)
+        at += tile_size
+    }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from =>
+        tile(data, from, std.num.min(from + tile_size, data.len()))
+    }
+    let table: Vec<Entry> = Vec.filled(SLOTS, EMPTY)
+    for part in parts {
+        for e in part { add(data, mut table, e) }
+    }
+    table.retain { e => e.count > 0 }
+    table
+}
+
+fn push_tenths(mut out: str, v: i64) {
+    if v < 0 { out.push("-") }
+    let u = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+    out.push("${u / 10}.${u % 10}")
+}
+
+/// Pairs each entry with its name copied out of `data`.
+fn named(data: [u8], entries: Vec<Entry>) -> Vec<(str, Entry)> fails { std.Malformed } {
+    let rows: Vec<(str, Entry)> = []
+    for e in entries {
+        rows.push((std.text.from_utf8_slice(data[e.at..e.at + e.len])?, e))
+    }
+    rows
+}
+
+/// Adds `rows` to `totals`.
+fn merge(mut totals: Map<str, Entry>, rows: Vec<(str, Entry)>) {
+    for row in rows {
+        let e = row.1
+        let _ = totals.update_or_insert_str(row.0, { => e }, { mut t =>
+            t.min = std.num.min(t.min, e.min)
+            t.max = std.num.max(t.max, e.max)
+            t.sum += e.sum
+            t.count += e.count
+        })
+    }
+}
+
+/// Takes tiles from `next` until none are left, reading each into one reused buffer.
+fn worker(fd: std.os.Fd, size: u64, tile_size: u64, next: std.sync.Atomic<u64>) -> Vec<(str, Entry)>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let totals: Map<str, Entry> = Map.new()
+    let buf = std.bytes.Bytes.with_capacity(tile_size + LONGEST_LINE + 1)
+    loop {
+        let at = next.fetch_add(1, std.sync.Ordering.Relaxed) * tile_size
+        if at >= size { break }
+        // One byte before the tile shows whether a line starts right at its edge.
+        let lead: u64 = if at > 0 { 1 } else { 0 }
+        buf.clear()
+        let _ = std.sys.Fs.read_at(fd, at - lead, lead + tile_size + LONGEST_LINE, mut buf)?
+        let data = buf.view_of()
+        merge(mut totals, named(data, tile(data, lead, std.num.min(lead + tile_size, data.len())))?)
+    }
+    totals.into_entries()
+}
+
+/// `worker` with its failures folded into one type, so a result can cross threads.
+fn work(fd: std.os.Fd, size: u64, tile_size: u64, next: std.sync.Atomic<u64>) -> Vec<(str, Entry)>
+    needs { std.sys.Fs } fails { Stopped } {
+    worker(fd, size, tile_size, next) catch {
+        std.sys.IoError { path, .. } => fail Stopped { why: "I/O error while reading $path" },
+        std.Malformed { .. } => fail Stopped { why: "a station name is not valid UTF-8" },
+    }
+}
+
+/// Like `solve`, but reads the file in blocks. Better when it is larger than memory.
+pub fn solve_blocks(path: str, tile_size: u64) -> Vec<(str, Entry)>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Stopped } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let next = std.sync.Atomic.new<u64>(0)
+    let width = std.tasks.Tasks.width()
+    let parts = std.tasks.for_n_bounded(width, width) { _ => try work(fd, size, tile_size, next) }
+    let totals: Map<str, Entry> = Map.new()
+    for part in move parts { merge(mut totals, (move part)?) }
+    totals.into_entries()
+}
+
+/// `{Abha=-23.0/18.0/59.2, ...}` sorted by name. Means round half up, as in the challenge.
+pub fn report(move rows: Vec<(str, Entry)>) -> str {
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out = "{"
+    for i in 0..rows.len() {
+        let e = rows[i].1
+        if i > 0 { out.push(", ") }
+        out.push(rows[i].0)
+        out.push("=")
+        push_tenths(mut out, e.min.to_i64())
+        out.push("/")
+        let n = e.count.to_i64()
+        push_tenths(mut out, std.i64.div_floor(2 * e.sum + n, 2 * n))
+        out.push("/")
+        push_tenths(mut out, e.max.to_i64())
+    }
+    out.push("}\n")
+    out
+}
+
+@derive(Copy)
+struct Simple { min: i64, max: i64, sum: i64, count: i64 }
+
+/// The same answer the plain way: split lines, parse, count in a `Map`.
+pub fn simple(text: str) -> str fails { std.Malformed, std.Overflow, std.NotFound } {
+    let seen: Map<str, Simple> = Map.new()
+    for line in text.lines() {
+        let kv = line.split_once(";")?
+        let v = std.num.parse_i64(kv.after.replace(".", ""))?
+        let s = seen.lookup(kv.before) ?? Simple { min: v, max: v, sum: 0, count: 0 }
+        seen.insert(kv.before.clone(), Simple {
+            min: std.num.min(s.min, v), max: std.num.max(s.max, v), sum: s.sum + v, count: s.count + 1,
+        })
+    }
+    let names = seen.keys()
+    names.sort()
+    let parts: Vec<str> = []
+    for name in names {
+        let s = seen.get(name)?
+        let part = "$name="
+        push_tenths(mut part, s.min)
+        part.push("/")
+        push_tenths(mut part, std.i64.div_floor(2 * s.sum + s.count, 2 * s.count))
+        part.push("/")
+        push_tenths(mut part, s.max)
+        parts.push(part)
+    }
+    "{${std.text.join(parts, ", ")}}\n"
+}
+
+struct Station { name: str, mean: i64 }
+
+@inline
+fn next(mut x: u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+/// `rows` lines with random stations and roughly normal temperatures (spread 10 degrees).
+fn make_block(stations: Vec<Station>, seed: u64, rows: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(rows * 16)
+    let x = mix(seed + 1, MIX) | 1
+    for _ in 0..8 { let _ = next(mut x) }
+    for _ in 0..rows {
+        let s = (next(mut x) >> 32) * stations.len() >> 32
+        // Eight 16-bit uniforms: mean 262140, standard deviation about 53510.
+        let a = next(mut x)
+        let b = next(mut x)
+        let sum: u64 = 0
+        for k in 0..4 {
+            sum += (a >> (k * 16)) & 0xFFFF
+            sum += (b >> (k * 16)) & 0xFFFF
+        }
+        let v = stations[s].mean + (sum.to_i64() - 262140) * 100 / 53510
+        v = std.num.clamp(v, -999, 999)
+        out.push_str(stations[s].name)
+        out.push_byte(';')
+        if v < 0 { out.push_byte('-') }
+        let u = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+        out.push_u64(u / 10)
+        out.push_byte('.')
+        out.push_u64(u % 10)
+        out.push_byte('\n')
+    }
+    out
+}
+
+fn make(list: str, rows: u64, path: str) needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let stations: Vec<Station> = []
+    for line in std.sys.Fs.read_text(list)?.trim().lines() {
+        let kv = line.split_once(";")?
+        stations.push(Station { name: kv.before.clone(), mean: std.num.parse_i64(kv.after.replace(".", ""))? })
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let block: u64 = 1_000_000
+    let done: u64 = 0
+    while done < rows {
+        let sizes: Vec<(u64, u64)> = []
+        for _ in 0..16 {
+            let n = std.num.min(block, rows - done)
+            if n > 0 { sizes.push((done, n)) }
+            done += n
+        }
+        let blocks = std.tasks.par_map_dynamic(sizes, 1) { s => make_block(stations, s.0, s.1) }
+        for b in blocks { std.sys.Fs.write_all(fd, b.view_of())? }
+    }
+}
+
+fn print_answer(move rows: Vec<(str, Entry)>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lines: u64 = 0
+    for row in rows { lines += row.1.count }
+    std.sys.Stdio.eprintln("$lines rows, ${rows.len()} stations")
+    std.sys.Stdio.write_out(report(move rows))?
+}
+
+fn solve_mapped(path: str) -> Vec<(str, Entry)> needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { std.ReadMap.close(move map) catch { _ => () } }
+    named(map.view_of(), solve(map.view_of(), TILE))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() == 4 && args[0] == "make" {
+                make(args[1], std.num.parse_u64(args[2])?, args[3])?
+            } else if args.len() == 2 && args[0] == "solve" {
+                print_answer(solve_blocks(args[1], TILE)?)?
+            } else if args.len() == 2 && args[0] == "mapped" {
+                print_answer(solve_mapped(args[1])?)?
+            } else if args.len() == 2 && args[0] == "check" {
+                std.sys.Stdio.write_out(simple(std.sys.Fs.read_text(args[1])?)?)?
+            } else {
+                fail Usage {}
+            }
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("I/O error: $path")
+                1
+            },
+            std.Malformed { .. } => 2,
+            std.Overflow {} => 2,
+            std.NotFound {} => 2,
+            Stopped { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            },
+            Usage {} => {
+                std.sys.Stdio.eprintln("usage: brc make STATIONS ROWS OUT | solve FILE | mapped FILE | check FILE")
+                3
+            },
+        }
+    }
+}
+
+const SAMPLE: str = "Oslo;-0.4\nWashington, D.C.;14.6\nOslo;12.3\nZürich;-99.9\nOslo;-0.5\nZürich;99.9\nWau;0.0\nWau;0.1\n"
+
+test "small sample worked out by hand" {
+    provide { std.tasks.PoolTasks } {
+        let d: [u8] = SAMPLE
+        assert report(named(d, solve(d, TILE))?)
+            == "{Oslo=-0.5/3.8/12.3, Washington, D.C.=14.6/14.6/14.6, Wau=0.0/0.1/0.1, Zürich=-99.9/0.0/99.9}\n"
+    }
+}
+
+test "any tile size gives the simple answer" (seed: u64, mut random: std.Tape) {
+    let stations: Vec<Station> = [Station { name: "A", mean: -5 }, Station { name: "Las Palmas de Gran Canaria", mean: 212 },
+        Station { name: "Eightchr", mean: 990 }, Station { name: "Yaoundé", mean: -990 }]
+    let text = make_block(stations, random.pick(1000), 1 + random.pick(60)).to_str()?
+    let size = 1 + random.pick(300)
+    provide { std.tasks.PoolTasks } {
+        let d: [u8] = text
+        let want = simple(text)?
+        assert report(named(d, solve(d, size))?) == want
+    }
+}
+
+test "reading in blocks gives the simple answer" (seed: u64, mut random: std.Tape) {
+    let stations: Vec<Station> = [Station { name: "A", mean: -5 }, Station { name: "Washington, D.C.", mean: 146 },
+        Station { name: "Las Palmas de Gran Canaria", mean: 212 }]
+    let text = make_block(stations, random.pick(1000), 1 + random.pick(60)).to_str()?
+    let size = 1 + random.pick(300)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("d.txt", text)?
+        assert report(solve_blocks("d.txt", size)?) == simple(text)?
+    }
+}

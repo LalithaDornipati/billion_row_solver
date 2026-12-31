@@ -1,0 +1,25 @@
+ok: built brc.main -> /data/brc4
+== 100M rows, 1.4 GB, already in memory
+solve: 100000000 rows, 413 stations  real	0m1.691s user	0m4.813s sys	0m3.894s 
+mapped: 100000000 rows, 413 stations  real	0m0.666s user	0m3.559s sys	0m0.520s 
+solve: 100000000 rows, 413 stations  real	0m0.564s user	0m2.848s sys	0m1.283s 
+mapped: 100000000 rows, 413 stations  real	0m0.422s user	0m2.591s sys	0m0.190s 
+solve: 100000000 rows, 413 stations  real	0m0.482s user	0m2.471s sys	0m1.130s 
+mapped: 100000000 rows, 413 stations  real	0m0.399s user	0m2.405s sys	0m0.161s 
+solve: 100000000 rows, 413 stations  real	0m0.472s user	0m2.433s sys	0m1.091s 
+mapped: 100000000 rows, 413 stations  real	0m0.409s user	0m2.403s sys	0m0.176s 
+solve: 100000000 rows, 413 stations  real	0m0.509s user	0m2.528s sys	0m1.102s 
+mapped: 100000000 rows, 413 stations  real	0m0.406s user	0m2.393s sys	0m0.161s 
+== 1B rows, 13.8 GB, read from disk
+solve: 1000000000 rows, 413 stations  real	0m10.464s user	0m37.675s sys	0m23.719s 
+  same answer as before
+solve: 1000000000 rows, 413 stations  real	0m10.226s user	0m37.712s sys	0m23.716s 
+  same answer as before
+solve: 1000000000 rows, 413 stations  real	0m10.773s user	0m37.654s sys	0m25.906s 
+  same answer as before
+solve: 1000000000 rows, 413 stations  real	0m10.590s user	0m37.148s sys	0m25.657s 
+  same answer as before
+solve: 1000000000 rows, 413 stations  real	0m11.146s user	0m38.272s sys	0m26.899s 
+  same answer as before
+mapped: 1000000000 rows, 413 stations  real	0m22.395s user	0m45.361s sys	0m35.398s 
+  same answer as before

@@ -1,0 +1,13 @@
+m100.txt, 1.4 GB, 12 rounds, all answers identical
+
+solve         median s     min     max  user s   sys s  vs Blood
+  Blood          0.530   0.507   0.710    2.74    1.17  1.00x
+  C              0.520   0.486   0.697    2.64    1.13  0.98x
+  Rust           0.568   0.535   0.598    2.98    1.12  1.07x
+  Rust+checks    0.538   0.519   0.678    2.80    1.17  1.02x
+
+mapped        median s     min     max  user s   sys s  vs Blood
+  Blood          0.433   0.388   0.528    2.55    0.22  1.00x
+  C              0.384   0.348   0.498    2.29    0.17  0.89x
+  Rust           0.440   0.407   0.554    2.75    0.17  1.02x
+  Rust+checks    0.411   0.394   0.587    2.55    0.17  0.95x
